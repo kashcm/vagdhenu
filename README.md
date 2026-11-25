@@ -51,6 +51,21 @@ to ~1e-5; on the GPU the difference is the hardware's reduced-precision fp32 mat
 Use it from Python with `from vagdhenu_mlx import Renderer` (same `render_one()` API as `render_core.Renderer`), or
 run the Gradio demo on it with `VAGDHENU_BACKEND=mlx VAGDHENU_MLX_MODEL=models/mlx python demo/server.py`.
 
+### Svara notation (post-render re-pitching)
+The model has no pitch input, so a written svara is applied *after* synthesis: `src/svara.py` parses the
+notation, places the akṣaras on the rendered audio (laghu/guru-proportional) and shifts each one onto its note
+with WORLD, keeping timbre and timing. CPU only; needs `pip install pyworld`.
+```bash
+# Vedic accents in the text (॒ anudātta · ॑ svarita · ᳚ dīrgha svarita; unmarked = udātta at Sa)
+python src/svara.py --wav render.wav --text "अ॒ग्निमी॑ळे पु॒रोहि॑तं य॒ज्ञस्य॑ दे॒वमृ॒त्विज᳚म्" --out svara.wav
+# or sargam, one token per akṣara (lower-case komal, ' / , for octaves, a>b glide, _ leave as rendered)
+python src/svara.py --wav render.wav --text "राम राम" --notes "S R G m" --out svara.wav
+```
+From Python, `svara.render_with_svara(renderer, text, meter)` strips the marks, renders with either backend and
+re-pitches. Defaults: anudātta −2 and svarita +1 semitones from Sa (`--anudatta/--svarita`), Sa = the clip's median
+pitch (`--sa`). The wav must be a render of exactly the given text. Small intervals (Vedic three-tone) are the
+intended use; shifts are clamped at 7 semitones. Tests: `pytest tests/test_svara.py`.
+
 The batch renderer takes a shard JSON: `[{"id","meter","padas":[devanagari…],"seed","out"}]`. For one-off single-verse renders see `src/render_production.py`. `CHAMP_ROOT` env overrides the weights dir (default `models/`).
 
 ## Case studies
