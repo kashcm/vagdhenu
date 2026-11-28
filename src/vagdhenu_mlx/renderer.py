@@ -26,6 +26,7 @@ import prep_text as PT  # noqa: E402
 from chant_text import (  # noqa: E402
     FALLBACK_METER, SR, _aksharas, _anusvara_m, _danda_fix, _ends_halant, _hna_metathesis,
     _rep_depths, _satva, _visarga_ksha, _vocalic_l, detect_meter_key, gate, n_aksharas, split_padas,
+    soft_onset, GATE_LEAD, GATE_LEAD_SOFT,
 )
 from .cfm import Reference, Request, Synth, chunk_text  # noqa: E402
 from .model import load_bigvgan, load_dit  # noqa: E402
@@ -133,14 +134,18 @@ class Renderer:
         return out
 
     # ------------------------------------------------------------------ public API
-    def _stitch(self, segs, GAPS, fric=False, halant=False):
-        if len(segs) == 1:
-            return gate(segs[0], fric=fric, halant=halant)
+    def _stitch(self, segs, GAPS, softs, halant=False):
+        """Gate every segment with its own soft-onset flag and join with GAPS. The lead beyond the old 30 ms
+        comes out of the gap before the segment, so the spacing between pādas (and the total length) stays."""
         b = []; last = len(segs) - 1
         for i, s in enumerate(segs):
-            b += [gate(s, fric=(fric and i == 0), halant=(halant and i == last)),
-                  GAPS[i] if i < len(GAPS) else GAPS[-1]]
-        return np.concatenate(b[:-1])
+            g = gate(s, soft=softs[i], halant=(halant and i == last))
+            if i > 0:
+                gap = GAPS[i-1] if i-1 < len(GAPS) else GAPS[-1]
+                extra = int(((GATE_LEAD_SOFT if softs[i] else GATE_LEAD) - 0.03)*SR)
+                b.append(gap[:max(int(0.15*SR), len(gap) - extra)])
+            b.append(g)
+        return np.concatenate(b)
 
     def render_one(self, text, meter, seed=60, no_sandhi=True, speed=None, sps=None):
         """Synthesize one shloka. text = free Devanagari (split into padas on newline/danda).
@@ -201,10 +206,9 @@ class Renderer:
             mxv = np.abs(y).max()
             bseg.append(y / mxv * 0.97 if mxv > 1 else y)
 
-        _slp = PT.align_slp1(padas[0])
-        fric = bool(_slp) and _slp[0] in ("S", "z", "s", "h")
+        softs = [soft_onset(p) for p in padas]       # per pāda (was: ś/ṣ/s/h on the first pāda only)
         halant = _ends_halant(PIECES[-1])
-        return SR, self._stitch(bseg, GAPS, fric=fric, halant=halant)
+        return SR, self._stitch(bseg, GAPS, softs, halant=halant)
 
 
 def _cross_fade(waves: list[np.ndarray], dur_s: float = CROSS_FADE_S) -> np.ndarray:

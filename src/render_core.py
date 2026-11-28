@@ -26,7 +26,7 @@ FALLBACK_METER = "vasantatilaka"
 # Text helpers live in chant_text.py (shared with the MLX backend); re-exported here.
 from chant_text import (  # noqa: E402,F401
     n_aksharas, _aksharas, _rep_depths, _danda_fix, _anusvara_m, _satva, _visarga_ksha,
-    _hna_metathesis, _vocalic_l, gate, _ends_halant, split_padas, detect_meter_key,
+    _hna_metathesis, _vocalic_l, gate, soft_onset, GATE_LEAD, GATE_LEAD_SOFT, _ends_halant, split_padas, detect_meter_key,
     _VMATRA, _VECHO_SHORT, _VLONG, _AN_KA, _AN_CA, _AN_TTA, _AN_TA, _SATVA, _KSHA, _VIRAMA, _DANDAS,
 )
 
@@ -113,13 +113,18 @@ class Renderer:
         self._refcache[key] = val
         return val
 
-    def _stitch(self, segs, GAPS, fric=False, halant=False):
-        if len(segs) == 1: return gate(segs[0], fric=fric, halant=halant)
+    def _stitch(self, segs, GAPS, softs, halant=False):
+        """Gate every segment with its own soft-onset flag and join with GAPS. The lead beyond the old 30 ms
+        comes out of the gap before the segment, so the spacing between pādas (and the total length) stays."""
         b = []; last = len(segs) - 1
         for i, s in enumerate(segs):
-            b += [gate(s, fric=(fric and i == 0), halant=(halant and i == last)),
-                  GAPS[i] if i < len(GAPS) else GAPS[-1]]
-        return np.concatenate(b[:-1])
+            g = gate(s, soft=softs[i], halant=(halant and i == last))
+            if i > 0:
+                gap = GAPS[i-1] if i-1 < len(GAPS) else GAPS[-1]
+                extra = int(((GATE_LEAD_SOFT if softs[i] else GATE_LEAD) - 0.03)*SR)
+                b.append(gap[:max(int(0.15*SR), len(gap) - extra)])
+            b.append(g)
+        return np.concatenate(b)
 
     def render_one(self, text, meter, seed=60, no_sandhi=True, speed=None, sps=None):
         """Synthesize one shloka. text = free Devanagari (split into padas on newline/danda).
@@ -176,8 +181,7 @@ class Renderer:
             y = self._bvgan(self.cap.last); mx = np.abs(y).max(); y = y/mx*0.97 if mx > 1 else y
             bseg.append(y)
 
-        _slp = PT.align_slp1(padas[0])
-        fric = bool(_slp) and _slp[0] in ("S", "z", "s", "h")
+        softs = [soft_onset(p) for p in padas]       # per pāda (was: ś/ṣ/s/h on the first pāda only)
         halant = _ends_halant(PIECES[-1])
-        final = self._stitch(bseg, GAPS, fric=fric, halant=halant)
+        final = self._stitch(bseg, GAPS, softs, halant=halant)
         return SR, final
