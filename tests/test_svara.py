@@ -209,12 +209,16 @@ def test_notes_hit_written_notes_and_hold_level(pw):
     got = [a.result_st for a in aks]
     assert len(out) == len(y) and rep["clamped"] == 0
     assert np.max(np.abs(np.array(got) - target)) < 0.20, got
-    # the slow in-syllable wobble is removed: notes are level, unlike the default shift mode
+    # with keep_drift=0 the slow in-syllable wobble is removed: level notes, unlike the shift mode
     _, aks2 = V.with_sargam("कमलनयन हरे", want)
-    for a in aks2:
+    _, aks3 = V.with_sargam("कमलनयन हरे", want)
+    for a in aks2 + aks3:
         a.weight = 1.0
     shifted, _ = V.repitch(y, SR, aks2, sa_hz=170.0)
-    assert np.median(_spread_mid(out, aks, 170.0)) < 0.5 * np.median(_spread_mid(shifted, aks2, 170.0))
+    level, _ = V.repitch_notes(y, SR, aks3, sa_hz=170.0, keep_drift=0.0, keep_detail=0.25)
+    assert np.median(_spread_mid(level, aks3, 170.0)) < 0.5 * np.median(_spread_mid(shifted, aks2, 170.0))
+    # the default keeps some of the voice's own movement, but still less than the shift mode
+    assert np.median(_spread_mid(out, aks, 170.0)) < np.median(_spread_mid(shifted, aks2, 170.0))
 
 
 def test_notes_change_on_the_join_not_after_it(pw):

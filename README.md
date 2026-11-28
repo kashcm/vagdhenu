@@ -67,11 +67,14 @@ pitch (`--sa`). The wav must be a render of exactly the given text. Small interv
 intended use; shifts are clamped at 7 semitones. Tests: `pytest tests/test_svara.py`.
 
 `--mode notes` re-pitches the way vocal pitch correctors do. Akṣara joins are first moved onto the consonant
-(the vowel-band energy dip). Each akṣara becomes a level note, and the change between notes is a 50 ms S-curve
-centred on the join (`--transition_ms`, the "retune speed"), so the new note is reached by the vowel. The render's
-slow in-syllable rise and fall is removed (`--keep_drift 0`), and a quarter of its fast fluctuation is kept so the
-voice does not turn robotic (`--keep_detail 0.25`, "humanize"). `--overshoot 0.15` adds a small damped rise past
-each new note (from singing F0 models); it is off by default until a reference recording shows Vedic recitation uses it.
+(the vowel-band energy dip). Each akṣara is moved onto its note, and the change between notes is a 90 ms S-curve
+centred on the join (`--transition_ms`, the "retune speed"), so the new note is reached by the vowel. 30% of the
+render's slow in-syllable rise and fall (`--keep_drift 0.3`) and 70% of its fast fluctuation (`--keep_detail 0.7`,
+"humanize") are kept, so the voice does not turn robotic; `--keep_drift 0 --keep_detail 0.25` gives level notes.
+Only frames whose pitch can be trusted are corrected (loud enough, and the DIO tracker agrees with Harvest); quiet
+consonant frames follow their neighbours, and octave errors are folded back before analysis. `--overshoot 0.15` adds
+a small damped rise past each new note (from singing F0 models); it is off by default until a reference recording
+shows Vedic recitation uses it.
 ```bash
 python src/svara.py --wav render.wav --text "अ॒ग्निमी॑ळे पु॒रोहि॑तं य॒ज्ञस्य॑ दे॒वमृ॒त्विज᳚म्" --mode notes --out svara.wav
 ```

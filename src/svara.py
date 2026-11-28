@@ -461,6 +461,27 @@ def refine_boundaries(y, sr, aks, search_s=0.08, penalty_db=4.0, min_s=0.04):
     return aks
 
 
+def fix_octaves(f0, win_s=0.15, jump_st=6.0):
+    """Fold octave (and sub-harmonic) errors of the pitch tracker back onto the local pitch.
+    A voiced frame more than jump_st from the running median of its neighbourhood is moved by
+    whole octaves towards it. Unvoiced frames (0) are left alone. Returns a new array."""
+    f0 = np.asarray(f0, dtype=np.float64).copy()
+    v = f0 > 0
+    if v.sum() < 3:
+        return f0
+    st = np.full(len(f0), np.nan)
+    st[v] = 12 * np.log2(f0[v])
+    idx = np.flatnonzero(v)
+    filled = np.interp(np.arange(len(f0)), idx, st[idx])
+    w = max(int(round(win_s / FRAME_S)) | 1, 3)
+    pad = np.pad(filled, w // 2, mode="edge")
+    ref = np.median(np.lib.stride_tricks.sliding_window_view(pad, w), axis=1)
+    d = st - ref
+    bad = v & (np.abs(d) > jump_st)
+    f0[bad] = f0[bad] * 2.0 ** (-np.round(d[bad] / 12))
+    return f0
+
+
 def _masked_lowpass(x, mask, n):
     """Hann low-pass of x over frames where mask is True (others do not leak in)."""
     k = np.hanning(n | 1)
@@ -469,9 +490,9 @@ def _masked_lowpass(x, mask, n):
     return np.where(den > 1e-6, num / np.maximum(den, 1e-6), 0.0)
 
 
-def repitch_notes(y, sr, aks, sa_hz=None, transition_ms=50.0, keep_drift=0.0, keep_detail=0.25,
+def repitch_notes(y, sr, aks, sa_hz=None, transition_ms=90.0, keep_drift=0.3, keep_detail=0.7,
                   detail_clip=0.4, drift_ms=120.0, overshoot=0.0, max_shift=7.0, refine=True,
-                  snap=True, placed=False, verify=False):
+                  snap=True, placed=False, verify=False, min_rms=0.12):
     """Note-based re-pitching, after the way vocal pitch correctors treat a sung line.
 
     Each akṣara becomes a note on its svara target. The render's own pitch is split into a slow
@@ -502,6 +523,7 @@ def repitch_notes(y, sr, aks, sa_hz=None, transition_ms=50.0, keep_drift=0.0, ke
     voiced = f0 > 0
     if not voiced.any():
         raise ValueError("no pitch found in the clip")
+    f0 = fix_octaves(f0)                     # before the spectral analysis too, not only the target
     sa = float(sa_hz) if sa_hz else float(np.median(f0[voiced]))
     st = np.where(voiced, 12 * np.log2(np.where(voiced, f0, sa) / sa), 0.0)
     n = len(f0)
@@ -542,8 +564,23 @@ def repitch_notes(y, sr, aks, sa_hz=None, transition_ms=50.0, keep_drift=0.0, ke
             if s < n:
                 line_s[s:e] += overshoot * d * hump[:e - s]
 
-    slow = _masked_lowpass(st, voiced, int(round(drift_ms / 1000 / FRAME_S)))
-    detail = np.clip(np.where(voiced, st - slow, 0.0), -detail_clip, detail_clip)
+    # Only frames whose pitch reading can be trusted are put on the note: loud enough, and the
+    # second tracker (DIO) agrees. Harvest calls almost every frame voiced, so quiet consonants
+    # and decays carry wild readings; forcing those onto the note buzzes the consonants. They
+    # take the shift of their reliable neighbours instead (pitch correctors' tracking threshold).
+    x = np.ascontiguousarray(y)
+    f0d, td = pw.dio(x, sr, f0_floor=65.0, f0_ceil=500.0, frame_period=FRAME_S * 1000)
+    f0d = pw.stonemask(x, f0d, td, sr)[:n]
+    f0d = np.pad(f0d, (0, n - len(f0d)))
+    rms = _frame_rms(y, sr)[:n]
+    rms = np.pad(rms, (0, n - len(rms))) / max(float(rms.max()), 1e-9)
+    agree = (f0d > 0) & (np.abs(12 * np.log2(np.where(f0d > 0, f0d, 1.0) / np.where(voiced, f0, 1.0))) < 1.0)
+    reliable = voiced & ~free & agree & (rms > min_rms)
+    if reliable.sum() < 3:
+        reliable = voiced & ~free
+
+    slow = _masked_lowpass(st, reliable, int(round(drift_ms / 1000 / FRAME_S)))
+    detail = np.clip(np.where(reliable, st - slow, 0.0), -detail_clip, detail_clip)
     near_join = np.zeros(n)                 # the render's own syllable-to-syllable moves are not detail
     half = max(int(round(transition_ms / 2000 / FRAME_S)), 1)
     for i0 in joins:
@@ -551,23 +588,21 @@ def repitch_notes(y, sr, aks, sa_hz=None, transition_ms=50.0, keep_drift=0.0, ke
     detail *= 1.0 - _smooth(near_join, 2 * half + 1)
     drift = np.zeros(n)
     for j, a in enumerate(aks):
-        sel = (owner == j) & voiced
+        sel = (owner == j) & reliable
         if a.target is not None and sel.sum() >= 3:
             drift[sel] = slow[sel] - np.median(slow[sel])
 
-    new_st = np.where(free, st, line_s + keep_drift * drift + keep_detail * detail)
-    # tracker glitches (an octave/subharmonic jump in a quiet consonant frame) sit far from
-    # their own local pitch; they go straight onto the note instead of being clamped part-way
-    glitch = voiced & ~free & (np.abs(st - slow) > 3.0)
-    drift[glitch] = 0.0
-    new_st[glitch] = line_s[glitch]
-    shift = new_st - st
+    want = line_s + keep_drift * drift + keep_detail * detail
+    anchor = reliable | (free & voiced)
+    anchor_shift = np.where(free, 0.0, want - st)
+    ai = np.flatnonzero(anchor)
+    shift = np.interp(np.arange(n), ai, anchor_shift[ai])  # unreliable frames follow their neighbours
     clamped = 0
     for j, a in enumerate(aks):
-        sel = (owner == j) & voiced & ~glitch
+        sel = (owner == j) & reliable
         if sel.any() and np.abs(shift[sel]).max() > max_shift:
             clamped += 1
-    shift = np.where(glitch, shift, np.clip(shift, -max_shift, max_shift))
+    shift = np.clip(shift, -max_shift, max_shift)
     new_st = st + shift
     f0_new = np.where(voiced, sa * 2 ** (new_st / 12), 0.0)
 
@@ -628,9 +663,9 @@ def main(argv=None):
     ap.add_argument("--no_snap", action="store_true", help="keep the purely proportional akṣara boundaries")
     ap.add_argument("--mode", choices=["shift", "notes"], default="shift",
                     help="shift: the original per-akṣara shift; notes: note-based (see repitch_notes)")
-    ap.add_argument("--transition_ms", type=float, default=50.0, help="notes: S-curve length between notes")
-    ap.add_argument("--keep_drift", type=float, default=0.0, help="notes: 0..1 of the slow in-syllable movement kept")
-    ap.add_argument("--keep_detail", type=float, default=0.25, help="notes: 0..1 of the fast fluctuation kept")
+    ap.add_argument("--transition_ms", type=float, default=90.0, help="notes: S-curve length between notes")
+    ap.add_argument("--keep_drift", type=float, default=0.3, help="notes: 0..1 of the slow in-syllable movement kept")
+    ap.add_argument("--keep_detail", type=float, default=0.7, help="notes: 0..1 of the fast fluctuation kept")
     ap.add_argument("--overshoot", type=float, default=0.0, help="notes: fraction of each note change to overshoot")
     ap.add_argument("--no_refine", action="store_true", help="notes: do not move joins onto consonant dips")
     a = ap.parse_args(argv)
