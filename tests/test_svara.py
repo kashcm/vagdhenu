@@ -181,3 +181,62 @@ def test_real_recording(pw):
     assert len(out) == len(y) and np.isfinite(out).all()
     err = [abs(a.result_st - a.target[0]) for a in aks if a.result_st is not None]
     assert len(err) >= 14 and np.median(err) < 0.35 and np.mean(np.array(err) < 1.0) >= 0.85, err
+
+
+# ---------------------------------------------------------------- note-based mode
+def _spread_mid(y, aks, sa, frac=0.6):
+    """p90-p10 of the pitch (semitones) over the middle frac of each akṣara."""
+    f0, _ = V.analyse_f0(y, SR)
+    out = []
+    for a in aks:
+        i0, i1 = int(a.t0 / V.FRAME_S), int(a.t1 / V.FRAME_S)
+        m = int((i1 - i0) * (1 - frac) / 2)
+        seg = f0[i0 + m:i1 - m]
+        seg = 12 * np.log2(seg[seg > 0] / sa)
+        out.append(float(np.percentile(seg, 90) - np.percentile(seg, 10)))
+    return out
+
+
+def test_notes_hit_written_notes_and_hold_level(pw):
+    sung = [0.3, -0.4, 0.2, 0.5, -0.3, 0.1, -0.2, 0.4]
+    want = "S R G m G R S n,"
+    _, aks = V.with_sargam("कमलनयन हरे", want)
+    for a in aks:
+        a.weight = 1.0
+    y = _voice(sung, vib=0.4)
+    out, rep = V.repitch_notes(y, SR, aks, sa_hz=170.0, verify=True)
+    target = [t[0] for t in V.parse_sargam(want)]
+    got = [a.result_st for a in aks]
+    assert len(out) == len(y) and rep["clamped"] == 0
+    assert np.max(np.abs(np.array(got) - target)) < 0.20, got
+    # the slow in-syllable wobble is removed: notes are level, unlike the default shift mode
+    _, aks2 = V.with_sargam("कमलनयन हरे", want)
+    for a in aks2:
+        a.weight = 1.0
+    shifted, _ = V.repitch(y, SR, aks2, sa_hz=170.0)
+    assert np.median(_spread_mid(out, aks, 170.0)) < 0.5 * np.median(_spread_mid(shifted, aks2, 170.0))
+
+
+def test_notes_change_on_the_join_not_after_it(pw):
+    _, aks = V.with_sargam("राम", "S G")                      # Sa then 4 semitones up
+    for a in aks:
+        a.weight = 1.0
+    y = _voice([0.0, 0.0], vib=0.0)
+    out, _ = V.repitch_notes(y, SR, aks, sa_hz=170.0, transition_ms=50.0, keep_detail=0.0)
+    f0, _ = V.analyse_f0(out, SR)
+    st = lambda t: 12 * np.log2(np.median([f for f in f0[int(t / V.FRAME_S) - 1:int(t / V.FRAME_S) + 2] if f > 0]) / 170.0)
+    j = aks[1].t0
+    assert 1.0 < st(j) < 3.0                                  # mid-way at the join (centred S-curve)
+    assert abs(st(j + 0.04) - 4.0) < 0.3                      # on the new note 40 ms later
+    assert abs(st(j - 0.04)) < 0.3                            # still on the old note 40 ms before
+
+
+def test_refine_boundaries_finds_the_consonant(pw):
+    _, aks = V.with_sargam("राम", "S S")
+    aks[0].weight, aks[1].weight = 1.0, 1.4                   # proportional split lands ~40 ms early
+    y = _voice([0.0, 0.0], vib=0.0)
+    V.place_aksharas(y, SR, aks, snap=False)
+    assert abs(aks[1].t0 - 0.40) > 0.03
+    V.refine_boundaries(y, SR, aks)
+    assert abs(aks[1].t0 - 0.40) < 0.015 and aks[0].t1 == aks[1].t0
+    assert all(a.t1 > a.t0 for a in aks)

@@ -426,6 +426,168 @@ def repitch(y, sr, aks, sa_hz=None, strength=1.0, flatten=0.5, glide_ms=60.0, ma
     return out.astype(np.float32), report
 
 
+# ── note-based re-pitching (pitch-correction style) ─────────────────────────────────────
+def _vowel_band_db(y, sr, lo_hz=300.0, hi_hz=2500.0, win_s=0.025):
+    """Energy in the vowel band per FRAME_S frame, in dB. Consonants (closures, fricatives,
+    nasals) dip here more sharply than in broadband RMS, so it marks akṣara joins better."""
+    hop, win = int(round(FRAME_S * sr)), int(round(win_s * sr))
+    n = 1 + len(y) // hop
+    x = np.concatenate([np.zeros(win // 2), np.asarray(y, dtype=np.float64), np.zeros(win)])
+    idx = np.arange(n)[:, None] * hop + np.arange(win)[None, :]
+    spec = np.abs(np.fft.rfft(x[idx] * np.hanning(win), axis=1)) ** 2
+    f = np.fft.rfftfreq(win, 1.0 / sr)
+    band = spec[:, (f >= lo_hz) & (f <= hi_hz)].sum(1)
+    return _smooth(10 * np.log10(band + 1e-10), 5)
+
+
+def refine_boundaries(y, sr, aks, search_s=0.08, penalty_db=4.0, min_s=0.04):
+    """Move each join between two touching akṣaras to the deepest vowel-band energy dip within
+    search_s, with a penalty of penalty_db per search_s of movement. Keeps order and a minimum
+    akṣara length. Joins across a pause are left alone. Mutates and returns aks."""
+    e = _vowel_band_db(y, sr)
+    w, m = int(round(search_s / FRAME_S)), int(round(min_s / FRAME_S))
+    for i in range(1, len(aks)):
+        a, b = aks[i - 1], aks[i]
+        if abs(a.t1 - b.t0) > 1e-6:
+            continue
+        c = int(round(b.t0 / FRAME_S))
+        lo = max(c - w, int(round(a.t0 / FRAME_S)) + m)
+        hi = min(c + w, int(round(b.t1 / FRAME_S)) - m, len(e) - 1)
+        if hi <= lo:
+            continue
+        k = np.arange(lo, hi + 1)
+        best = int(k[np.argmin(e[k] + penalty_db * np.abs(k - c) / w)])
+        a.t1 = b.t0 = best * FRAME_S
+    return aks
+
+
+def _masked_lowpass(x, mask, n):
+    """Hann low-pass of x over frames where mask is True (others do not leak in)."""
+    k = np.hanning(n | 1)
+    num = np.convolve(np.where(mask, x, 0.0), k, mode="same")
+    den = np.convolve(mask.astype(np.float64), k, mode="same")
+    return np.where(den > 1e-6, num / np.maximum(den, 1e-6), 0.0)
+
+
+def repitch_notes(y, sr, aks, sa_hz=None, transition_ms=50.0, keep_drift=0.0, keep_detail=0.25,
+                  detail_clip=0.4, drift_ms=120.0, overshoot=0.0, max_shift=7.0, refine=True,
+                  snap=True, placed=False, verify=False):
+    """Note-based re-pitching, after the way vocal pitch correctors treat a sung line.
+
+    Each akṣara becomes a note on its svara target. The render's own pitch is split into a slow
+    part (drift: the speech-like rise and fall inside a syllable) and a fast part (detail: the
+    small natural fluctuation that keeps a voice alive); drift is removed and some detail is put
+    back on the note (pitch-drift / pitch-modulation in Melodyne, "humanize" in Auto-Tune).
+
+    transition_ms  length of the S-curve between two notes ("retune speed"), centred on the
+                   akṣara join so the new note is reached by the vowel, with no lag
+    keep_drift     0..1 of the slow in-syllable movement to keep (0 = level notes)
+    keep_detail    0..1 of the fast fluctuation to keep; detail_clip caps it in semitones
+    drift_ms       the split between drift and detail (a Hann low-pass of this length)
+    overshoot      fraction of each note change to overshoot by and settle back (Saitou et al.
+                   singing F0 model). 0 = off; whether Vedic recitation has it is for a
+                   reference recording to show
+    refine         move joins onto the consonant (vowel-band energy dip) before shifting
+
+    Same return value as repitch()."""
+    pw = _world()
+    y = np.asarray(y, dtype=np.float64)
+    if y.ndim != 1:
+        raise ValueError("mono audio expected")
+    if not placed:
+        place_aksharas(y, sr, aks, snap=snap)
+        if refine:
+            refine_boundaries(y, sr, aks)
+    f0, t = analyse_f0(y, sr)
+    voiced = f0 > 0
+    if not voiced.any():
+        raise ValueError("no pitch found in the clip")
+    sa = float(sa_hz) if sa_hz else float(np.median(f0[voiced]))
+    st = np.where(voiced, 12 * np.log2(np.where(voiced, f0, sa) / sa), 0.0)
+    n = len(f0)
+
+    tgt = np.full(n, np.nan)                 # the note line, per frame
+    free = np.zeros(n, dtype=bool)           # "_" akṣaras: leave as rendered
+    owner = np.full(n, -1)
+    joins = []
+    for j, a in enumerate(aks):
+        i0, i1 = int(round(a.t0 / FRAME_S)), min(int(round(a.t1 / FRAME_S)), n)
+        if i1 <= i0:
+            continue
+        owner[i0:i1] = j
+        med = _akshara_median(f0, a)
+        a.measured_st = None if med is None else 12 * math.log2(med / sa)
+        if a.target is None:
+            free[i0:i1] = True
+            continue
+        tgt[i0:i1] = np.linspace(a.target[0], a.target[1], i1 - i0)
+        joins.append(i0)
+    known = ~np.isnan(tgt)
+    if not known.any():
+        return y.astype(np.float32), dict(sa_hz=round(sa, 2), clamped=0, max_shift_st=0.0, aksharas=aks)
+    idx = np.flatnonzero(known)
+    line = np.interp(np.arange(n), idx, tgt[idx])          # hold across pauses
+    line_s = _smooth(line, int(round(transition_ms / 1000 / FRAME_S)))   # centred S-curves
+
+    if overshoot > 0:                       # a damped hump past the new note, after the change
+        L = int(round(0.08 / FRAME_S))
+        hump = np.sin(np.pi * np.arange(L) / L) * np.exp(-np.arange(L) / (0.4 * L))
+        start_off = int(round(transition_ms / 2000 / FRAME_S))
+        for i0 in joins:
+            if i0 < 2 or np.isnan(tgt[i0]) or np.isnan(tgt[i0 - 1]):
+                continue
+            d = tgt[i0] - tgt[i0 - 1]
+            s = i0 + start_off
+            e = min(s + L, n)
+            if s < n:
+                line_s[s:e] += overshoot * d * hump[:e - s]
+
+    slow = _masked_lowpass(st, voiced, int(round(drift_ms / 1000 / FRAME_S)))
+    detail = np.clip(np.where(voiced, st - slow, 0.0), -detail_clip, detail_clip)
+    near_join = np.zeros(n)                 # the render's own syllable-to-syllable moves are not detail
+    half = max(int(round(transition_ms / 2000 / FRAME_S)), 1)
+    for i0 in joins:
+        near_join[max(i0 - half, 0):i0 + half] = 1.0
+    detail *= 1.0 - _smooth(near_join, 2 * half + 1)
+    drift = np.zeros(n)
+    for j, a in enumerate(aks):
+        sel = (owner == j) & voiced
+        if a.target is not None and sel.sum() >= 3:
+            drift[sel] = slow[sel] - np.median(slow[sel])
+
+    new_st = np.where(free, st, line_s + keep_drift * drift + keep_detail * detail)
+    # tracker glitches (an octave/subharmonic jump in a quiet consonant frame) sit far from
+    # their own local pitch; they go straight onto the note instead of being clamped part-way
+    glitch = voiced & ~free & (np.abs(st - slow) > 3.0)
+    drift[glitch] = 0.0
+    new_st[glitch] = line_s[glitch]
+    shift = new_st - st
+    clamped = 0
+    for j, a in enumerate(aks):
+        sel = (owner == j) & voiced & ~glitch
+        if sel.any() and np.abs(shift[sel]).max() > max_shift:
+            clamped += 1
+    shift = np.where(glitch, shift, np.clip(shift, -max_shift, max_shift))
+    new_st = st + shift
+    f0_new = np.where(voiced, sa * 2 ** (new_st / 12), 0.0)
+
+    report = dict(sa_hz=round(sa, 2), clamped=clamped,
+                  max_shift_st=round(float(np.abs(shift[voiced]).max()), 2), aksharas=aks)
+    sp = pw.cheaptrick(y, f0, t, sr)
+    ap = pw.d4c(y, f0, t, sr)
+    out = pw.synthesize(np.ascontiguousarray(f0_new), sp, ap, sr, frame_period=FRAME_S * 1000)
+    out = out[:len(y)] if len(out) >= len(y) else np.pad(out, (0, len(y) - len(out)))
+    pk, pk0 = float(np.abs(out).max()), float(np.abs(y).max())
+    if pk > pk0 > 0:
+        out *= pk0 / pk
+    if verify:
+        f1, _ = analyse_f0(out, sr)
+        for a in aks:
+            m = _akshara_median(f1, a)
+            a.result_st = None if m is None else 12 * math.log2(m / sa)
+    return out.astype(np.float32), report
+
+
 def render_with_svara(renderer, text, meter, notes=None, levels=None, sa_hz=None, repitch_kw=None, **render_kw):
     """Render a notated verse with either backend's Renderer and re-pitch it.
 
@@ -464,14 +626,26 @@ def main(argv=None):
     ap.add_argument("--glide_ms", type=float, default=60.0)
     ap.add_argument("--max_shift", type=float, default=7.0)
     ap.add_argument("--no_snap", action="store_true", help="keep the purely proportional akṣara boundaries")
+    ap.add_argument("--mode", choices=["shift", "notes"], default="shift",
+                    help="shift: the original per-akṣara shift; notes: note-based (see repitch_notes)")
+    ap.add_argument("--transition_ms", type=float, default=50.0, help="notes: S-curve length between notes")
+    ap.add_argument("--keep_drift", type=float, default=0.0, help="notes: 0..1 of the slow in-syllable movement kept")
+    ap.add_argument("--keep_detail", type=float, default=0.25, help="notes: 0..1 of the fast fluctuation kept")
+    ap.add_argument("--overshoot", type=float, default=0.0, help="notes: fraction of each note change to overshoot")
+    ap.add_argument("--no_refine", action="store_true", help="notes: do not move joins onto consonant dips")
     a = ap.parse_args(argv)
     y, sr = sf.read(a.wav)
     if y.ndim > 1:
         y = y.mean(1)
     _, aks = with_sargam(a.text, a.notes) if a.notes else \
         parse_svara(a.text, dict(anudatta=a.anudatta, svarita=a.svarita))
-    out, rep = repitch(y, sr, aks, sa_hz=a.sa, strength=a.strength, flatten=a.flatten, glide_ms=a.glide_ms,
-                       max_shift=a.max_shift, snap=not a.no_snap, verify=True)
+    if a.mode == "notes":
+        out, rep = repitch_notes(y, sr, aks, sa_hz=a.sa, transition_ms=a.transition_ms, keep_drift=a.keep_drift,
+                                 keep_detail=a.keep_detail, overshoot=a.overshoot, max_shift=a.max_shift,
+                                 refine=not a.no_refine, snap=not a.no_snap, verify=True)
+    else:
+        out, rep = repitch(y, sr, aks, sa_hz=a.sa, strength=a.strength, flatten=a.flatten, glide_ms=a.glide_ms,
+                           max_shift=a.max_shift, snap=not a.no_snap, verify=True)
     sf.write(a.out, out, sr)
     print(format_report(rep))
     print("->", a.out)
